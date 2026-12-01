@@ -1,12 +1,13 @@
 name: KRX 추세·골든크로스 모니터
 
 on:
-  schedule:
-    # GitHub Actions cron 은 UTC 기준.
-    # 06:40 UTC = 15:40 KST (장 마감 15:30 이후), 월~금 실행.
-    - cron: "40 6 * * 1-5"
+  # Scheduled by cron-job.org (exact time, KST) via workflow_dispatch; GitHub cron ran hours late.
   workflow_dispatch:        # 수동 실행 버튼 (Actions 탭에서)
     inputs:
+      scheduled:
+        description: "cron-job.org 예약 실행 (예약 실행과 같은 동작)"
+        type: boolean
+        default: false
       dry_run:
         description: "전송 없이 콘솔 미리보기"
         type: boolean
@@ -62,7 +63,7 @@ jobs:
         run: |
           ARGS="-v"
           # 자동(스케줄) 실행만 거래일 가드 적용. 수동 실행은 항상 전송.
-          if [ "${{ github.event_name }}" = "schedule" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.scheduled }}" = "true" ]; then
             ARGS="$ARGS --skip-if-closed"
           fi
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
