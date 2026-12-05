@@ -16,6 +16,10 @@ on:
         description: "기준일 YYYY-MM-DD (비우면 최근 거래일)"
         type: string
         default: ""
+      refresh:
+        description: "가격 캐시 무시하고 전 종목 재수집 (수 분 소요)"
+        type: boolean
+        default: false
 
 # 동시에 한 번만 실행 (캐시 경쟁 방지)
 concurrency:
@@ -57,6 +61,8 @@ jobs:
           BACKFILL_SAVE_EVERY: "300"
           # 시가총액 1000억 이상만 모니터링
           MIN_MARKET_CAP: "100000000000"
+          # 당일 종가는 20:30 KST 이후 확정. 그 전에 실행되면 최대 40분 대기.
+          LISTING_WAIT_MINUTES: "40"
           # 필요 시 여기서 파라미터 오버라이드 가능
           # MA_LONG: "200"
           # SIGNAL_LOOKBACK: "1"
@@ -68,6 +74,9 @@ jobs:
           fi
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
+          fi
+          if [ "${{ github.event.inputs.refresh }}" = "true" ]; then
+            ARGS="$ARGS --refresh"
           fi
           if [ -n "${{ github.event.inputs.as_of }}" ]; then
             ARGS="$ARGS --as-of ${{ github.event.inputs.as_of }}"

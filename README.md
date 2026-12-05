@@ -22,10 +22,12 @@ KOSPI / KOSDAQ 전 종목을 매 영업일 스크리닝하여, 아래 **두 조�
 
 ## ✨ 특징
 
-- **FinanceDataReader 기반** — KRX 사이트 변경/캡차에 취약한 `pykrx` 의존성을
-  걷어내고, 안정적인 FDR 로 전 종목 데이터를 수집합니다.
+- **네이버 증권 + FinanceDataReader** — 종목 목록·당일 종가·시가총액은 네이버 증권
+  시가총액 순위 API(시장별 수 페이지)로, 가격 이력은 FDR(네이버 일봉)로 수집합니다.
+  둘 다 넥스트레이드(NXT) 애프터마켓까지 반영한 같은 종가 기준이며,
+  **20:30 KST 이후** 확정됩니다. 네이버 목록이 실패하면 FDR `StockListing` 으로 대체.
 - **똑똑한 캐싱** — 가격 이력은 최초 1회만 종목별 백필(약 10~15분),
-  이후 매 영업일은 `StockListing` 의 당일 종가 한 줄만 추가하므로 빠릅니다.
+  이후 매 영업일은 스냅샷의 당일 종가 한 줄만 추가하므로 빠릅니다.
   (`data/close_prices.parquet`)
 - **벡터화 연산** — 이동평균/골든크로스 판정을 pandas 로 한 번에 계산.
 - **한눈에 읽히는 알림** — 신호 유형(200일선 돌파 / 골든크로스)별로 묶고,
@@ -83,6 +85,7 @@ python run.py              # 스크리닝 후 텔레그램 전송
 | `EXCLUDE_PREFERRED` | `true` | 우선주 제외(코드 끝자리≠0) |
 | `MIN_TRADING_VALUE` | `0` | 최소 거래대금(원) 필터, 0=미적용 |
 | `MIN_MARKET_CAP` | `100000000000` | 최소 시가총액(원) 필터, 0=미적용 (기본 1000억) |
+| `LISTING_WAIT_MINUTES` | `0` | 당일 종가 확정(20:30 KST) 전이면 최대 N분 대기 후 실패, 0=즉시 실패 (Actions 는 40) |
 
 > 💡 오늘 정확히 셋업이 완성된 종목은 날에 따라 0개일 수 있습니다.
 > 더 많은 후보를 보려면 `SIGNAL_LOOKBACK` 을 3~5 정도로 키워보세요.
@@ -106,12 +109,14 @@ python run.py              # 스크리닝 후 텔레그램 전송
 3. **동작 확인** — *Actions* 탭 → "KRX 추세·골든크로스 모니터" →
    *Run workflow* 로 수동 실행(테스트). 정상이면 매 평일 자동 실행됩니다.
 
-- 실행 시각: `cron: "0 9 * * 1-5"` = **매주 월~금 18:00 KST**(09:00 UTC).
-  바꾸려면 yml 의 cron 을 수정 (UTC 기준).
+- 실행 시각: GitHub cron 은 수 시간씩 지연되어, **cron-job.org** 가 매주 월~금
+  **20:40 KST** 에 `workflow_dispatch`(입력 `scheduled=true`)로 실행합니다.
+  당일 종가는 20:30 KST 이후 확정되므로 그 이전 시각으로 당기지 마세요.
+- 종가 기준을 처음부터 다시 맞추려면 *Run workflow* 에서 `refresh` 를 켜고 실행
+  (`dry_run` 을 같이 켜면 전송 없이 캐시만 재구축).
 - **가격 캐시**(`actions/cache`)로 첫 실행만 전 종목 백필하고, 이후는 빠르게 갱신.
 - 공휴일은 `--skip-if-closed` 로 자동 스킵됩니다.
 
-> ⚠️ GitHub cron 은 서버 부하 시 수~수십 분 지연될 수 있습니다(시간 엄수 X).
 > 무료 사용량: public 레포 무제한, private 레포도 월 2,000분으로 충분합니다.
 
 ---
@@ -120,14 +125,14 @@ python run.py              # 스크리닝 후 텔레그램 전송
 
 1. `run_daily.bat` 가 장 마감 후 실행되도록 등록합니다.
 2. **작업 스케줄러** → *작업 만들기*
-   - 트리거: 매주, 월~금, 시작 시간 `18:00`
+   - 트리거: 매주, 월~금, 시작 시간 `20:40` (당일 종가는 20:30 이후 확정)
    - 동작: 프로그램 시작 → `run_daily.bat` (시작 위치: 프로젝트 폴더)
 3. `--skip-if-closed` 덕분에 임시공휴일이면 자동으로 아무 작업 없이 종료합니다.
 4. 로그는 `data/run.log` 에 누적됩니다.
 
 PowerShell 한 줄 등록 예:
 ```powershell
-schtasks /Create /TN "KRX_Monitor" /TR "%CD%\run_daily.bat" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 18:00
+schtasks /Create /TN "KRX_Monitor" /TR "%CD%\run_daily.bat" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 20:40
 ```
 
 ---
@@ -142,7 +147,7 @@ schtasks /Create /TN "KRX_Monitor" /TR "%CD%\run_daily.bat" /SC WEEKLY /D MON,TU
 ├── requirements.txt
 ├── .env.example
 └── ema_monitor/
-    ├── data.py           # FDR 수집 + parquet 캐시
+    ├── data.py           # 네이버·FDR 수집 + parquet 캐시
     ├── screener.py       # 이동평균/골든크로스 판정
     ├── notifier.py       # 텔레그램 메시지 구성·전송
     └── pipeline.py       # 수집→스크리닝→알림 오케스트레이션

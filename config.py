@@ -63,6 +63,8 @@ class Config:
     min_trading_value: int = _get_int("MIN_TRADING_VALUE", 0)
     # 최소 시가총액(원). 0 이면 미적용. 기본 1000억.
     min_market_cap: int = _get_int("MIN_MARKET_CAP", 100_000_000_000)
+    # 당일 장 마감 데이터(20:30 KST 확정)가 아직이면 최대 N분 대기 후 실패. 0 = 즉시 실패.
+    listing_wait_minutes: int = _get_int("LISTING_WAIT_MINUTES", 0)
 
     @property
     def lookback_trading_days(self) -> int:

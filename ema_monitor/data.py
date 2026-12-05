@@ -2,25 +2,30 @@
 
 설계
 ----
-* 유니버스/스냅샷 : fdr.StockListing("KRX") 1회 호출로 전 종목의
-  코드·종목명·시장·당일종가·등락률·거래대금을 한 번에 확보.
+* 유니버스/스냅샷 : 네이버 증권 시가총액 순위 API(시장별 수 페이지)로 전 종목의
+  코드·종목명·시장·당일종가·등락률·거래대금·시가총액을 확보.
+  실패 시 fdr.StockListing("KRX") 로 대체.
 * 가격 이력(이동평균용) : 종목별 fdr.DataReader 로 종가 시계열 수집.
   - 최초 1회만 전 종목 백필(수분 소요) → parquet 캐시.
-  - 이후 매 영업일은 StockListing 의 '당일 종가' 한 줄만 추가(빠름).
+  - 이후 매 영업일은 스냅샷의 '당일 종가' 한 줄만 추가(빠름).
   - 신규 상장 종목만 추가 백필.
 """
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import FinanceDataReader as fdr
 import pandas as pd
+import requests
 from tqdm import tqdm
 
 from config import CACHE_FILE, CONFIG
+
+log = logging.getLogger("ema_monitor")
 
 _REF_TICKER = "005930"  # 삼성전자: 거래일 캘린더 기준
 
@@ -33,12 +38,111 @@ def _get_env_int(key: str, default: int) -> int:
 
 
 # ── 유니버스 / 스냅샷 ────────────────────────────────────────
-def get_listing() -> pd.DataFrame:
-    """필터링된 전 종목 스냅샷.
+# 1순위: 네이버 증권 시가총액 순위 API (장 마감·NXT 애프터마켓 종료 후 확정).
+#        과거 이력(fdr.DataReader = 네이버 일봉)과 같은 종가 기준이다.
+# 예비 : fdr.StockListing("KRX") — GitHub 캐시라 당일 장 마감 값이 밤늦게 채워진다.
+_NAVER_URL = "https://m.stock.naver.com/api/stocks/marketValue/{market}"
+_NAVER_PAGE_SIZE = 100
+_KST = dt.timezone(dt.timedelta(hours=9))
+# NXT 애프터마켓(~20:00) 종료 후 네이버 종가가 확정되는 시각(여유 포함).
+SETTLE_TIME_KST = dt.time(20, 30)
+_MIN_LISTING_ROWS = 100
+_WAIT_RETRY_SEC = 120
 
-    Returns DataFrame  index=code(str)
-        columns = name, market, close, change_pct, amount, marketcap
-    """
+
+class ListingNotReady(RuntimeError):
+    """당일 장 마감 데이터가 아직 확정되지 않음."""
+
+
+def _num(value) -> float:
+    try:
+        return float(str(value).replace(",", ""))
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _naver_rows(stocks: list[dict], market: str) -> list[dict]:
+    """네이버 API stocks 항목 → listing 행 (ETF/ETN 등 제외)."""
+    rows = []
+    for s in stocks:
+        if s.get("stockEndType") != "stock":
+            continue
+        rows.append({
+            "code": str(s["itemCode"]).zfill(6),
+            "name": s.get("stockName", ""),
+            "market": market,
+            "close": _num(s.get("closePrice")),
+            "change_pct": _num(s.get("fluctuationsRatio")),
+            "amount": _num(s.get("accumulatedTradingValue")) * 1e6,  # 백만원 → 원
+            "marketcap": _num(s.get("marketValue")) * 1e8,            # 억원 → 원
+            "traded_at": s.get("localTradedAt"),
+        })
+    return rows
+
+
+def _fetch_naver(markets: list[str], min_cap: int) -> tuple[pd.DataFrame, set[str]]:
+    """시장별 시가총액 내림차순 페이지를 min_cap 아래로 내려갈 때까지 수집."""
+    rows: list[dict] = []
+    statuses: set[str] = set()
+    headers = {"User-Agent": "Mozilla/5.0"}
+    for market in markets:
+        for page in range(1, 200):
+            r = requests.get(
+                _NAVER_URL.format(market=market),
+                params={"page": page, "pageSize": _NAVER_PAGE_SIZE},
+                headers=headers, timeout=15,
+            )
+            r.raise_for_status()
+            j = r.json()
+            statuses.add(str(j.get("marketStatus")))
+            stocks = j.get("stocks") or []
+            rows.extend(_naver_rows(stocks, market))
+            if len(stocks) < _NAVER_PAGE_SIZE:
+                break
+            if min_cap and _num(stocks[-1].get("marketValue")) * 1e8 < min_cap:
+                break
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df, statuses
+    return df.drop_duplicates("code").set_index("code"), statuses
+
+
+def _unsettled_reason(df: pd.DataFrame, statuses: set[str],
+                      now: dt.datetime) -> tuple[str | None, dt.date | None]:
+    """(미확정 사유 또는 None, 스냅샷 거래일)."""
+    traded = pd.to_datetime(df["traded_at"], errors="coerce", utc=True).dropna()
+    if traded.empty:
+        return "체결 시각 정보 없음", None
+    snap_date = traded.max().tz_convert(_KST).date()
+    if statuses != {"CLOSE"}:
+        return f"시장 상태 {sorted(statuses)}", snap_date
+    if snap_date == now.date() and now.time() < SETTLE_TIME_KST:
+        return (f"오늘({snap_date}) 종가 확정 전 "
+                f"(현재 {now:%H:%M} KST, 확정 {SETTLE_TIME_KST:%H:%M} 이후)"), snap_date
+    if df["close"].notna().mean() < 0.95:
+        return "종가 결측 다수", snap_date
+    return None, snap_date
+
+
+def _naver_listing(wait_minutes: int) -> pd.DataFrame:
+    """확정된 네이버 스냅샷. 미확정이면 wait_minutes 동안 재시도 후 ListingNotReady."""
+    deadline = time.monotonic() + max(0, wait_minutes) * 60
+    while True:
+        df, statuses = _fetch_naver(CONFIG.markets, CONFIG.min_market_cap)
+        if len(df) < _MIN_LISTING_ROWS:
+            raise ValueError(f"네이버 종목 수 비정상: {len(df)}")
+        reason, snap_date = _unsettled_reason(df, statuses, dt.datetime.now(_KST))
+        if reason is None:
+            df = df.drop(columns="traded_at")
+            df.attrs["as_of"] = snap_date
+            return df
+        if time.monotonic() + _WAIT_RETRY_SEC > deadline:
+            raise ListingNotReady(f"장 마감 데이터 미확정: {reason}")
+        log.info("장 마감 데이터 대기 중: %s → %d초 후 재시도", reason, _WAIT_RETRY_SEC)
+        time.sleep(_WAIT_RETRY_SEC)
+
+
+def _fdr_listing() -> pd.DataFrame:
     raw = fdr.StockListing("KRX")
     df = raw.rename(
         columns={
@@ -51,9 +155,18 @@ def get_listing() -> pd.DataFrame:
             "Marcap": "marketcap",        # 시가총액(원)
         }
     )
+    # 네이버와 같게: 코스닥 글로벌 세그먼트는 KOSDAQ 으로 취급
+    df["market"] = df["market"].replace({"KOSDAQ GLOBAL": "KOSDAQ"})
     df = df[df["market"].isin(CONFIG.markets)].copy()
+    # 장 시작 전에 올라온 파일은 종가/시총이 비어 있다.
+    if pd.to_numeric(df["marketcap"], errors="coerce").notna().mean() < 0.5:
+        raise ListingNotReady("장 마감 데이터 미확정: FDR 목록의 시가총액이 비어 있음")
     df["code"] = df["code"].astype(str).str.zfill(6)
-    df = df.set_index("code")
+    return df.set_index("code")
+
+
+def _filter_listing(df: pd.DataFrame) -> pd.DataFrame:
+    df = df[df["market"].isin(CONFIG.markets)]
 
     # 스팩 / 우선주 제외
     if CONFIG.exclude_spac:
@@ -67,7 +180,28 @@ def get_listing() -> pd.DataFrame:
         df = df[mc >= CONFIG.min_market_cap]
 
     keep = ["name", "market", "close", "change_pct", "amount", "marketcap"]
-    return df[[c for c in keep if c in df.columns]]
+    return df[[c for c in keep if c in df.columns]].copy()
+
+
+def get_listing() -> pd.DataFrame:
+    """필터링된 전 종목 스냅샷.
+
+    Returns DataFrame  index=code(str)
+        columns = name, market, close, change_pct, amount, marketcap
+        attrs["as_of"] = 스냅샷 거래일(date) — 알 수 없으면 없음
+    """
+    try:
+        df = _naver_listing(CONFIG.listing_wait_minutes)
+    except ListingNotReady:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 네트워크/형식 변경 → 예비 소스
+        log.warning("네이버 종목 목록 실패 (%s) → FDR StockListing 으로 대체", exc)
+        df = _fdr_listing()
+    as_of = df.attrs.get("as_of")
+    out = _filter_listing(df)
+    if as_of is not None:
+        out.attrs["as_of"] = as_of
+    return out
 
 
 # ── 거래일 캘린더 ────────────────────────────────────────────
@@ -183,8 +317,13 @@ def get_close_matrix(
     # 3) 당일 종가를 스냅샷에서 빠르게 보강 (백필이 못 채운 최신일).
     #    신규상장 백필 직후엔 최신일 행이 그 종목만 채워진 채 존재할 수 있으므로
     #    행 유무가 아니라 셀 단위로 NaN 만 스냅샷 종가로 메운다.
-    snap_close = listing["close"].astype("float64")
-    if latest not in cache.index:
+    #    스냅샷 거래일이 최신 거래일과 다르면(예: 휴장일 실행) 보강하지 않는다.
+    snap_date = listing.attrs.get("as_of")
+    snap_close = pd.to_numeric(listing["close"], errors="coerce").astype("float64")
+    if snap_date is not None and pd.Timestamp(snap_date) != latest:
+        log.info("스냅샷 거래일(%s) ≠ 최신 거래일(%s) → 당일 종가 보강 생략",
+                 snap_date, latest.date())
+    elif latest not in cache.index:
         cache.loc[latest] = snap_close
     else:
         cache.loc[latest] = cache.loc[latest].fillna(snap_close)
